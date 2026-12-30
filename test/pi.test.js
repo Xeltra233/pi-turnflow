@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 const root = resolve(import.meta.dirname, "..");
 const cli = join(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "bundle", "cli.js");
 const cap = "本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）";
+const persistentCap = "本会话累计调用已达 100 次上限，跨日不清零，重发也可能计次。请新开会话继续，已有合格记录不受影响。";
 const text = m => typeof m.content === "string" ? m.content : m.content?.map(b => b.text).join("") ?? "";
 const byRole = (messages, role) => messages.filter(m => m.role === role).map(text);
 
@@ -47,6 +48,7 @@ async function fixture(t) {
     if (last === "other-error") return fail("unrelated request");
     if (last === "retry" && retries++ === 0) return fail("overloaded", "transient", 503);
     if (last.startsWith("trigger-limit")) return fail("rate limit", "session_turn_limit_exceeded");
+    if (last === "persistent-cap") return fail(persistentCap);
     if (last === "cap" || last === "double-cap") {
       repeated = last === "double-cap";
       return fail(cap);
@@ -222,7 +224,7 @@ test("Pi's subagent example returns the failed task to the original parent witho
   }, { flags: ["-e", example], tools: "read,subagent" });
 });
 
-for (const trigger of ["cap", "double-cap"]) {
+for (const trigger of ["cap", "persistent-cap", "double-cap"]) {
   test(`RPC links the original file and sends the active user history exactly once: ${trigger}`, async t => {
     await runPi(await fixture(t), async ({ command, prompt, requests }) => {
       await prompt("first-task");

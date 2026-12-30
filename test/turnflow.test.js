@@ -217,6 +217,7 @@ test("extension instances do not share compaction guards", async () => {
 
 const cumulative = "400 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响） (type=invalid_request_error param=invalid_request_error)\nraw-http-request=fixture.json";
 const codedCap = "Error Code invalid_request_error: 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）";
+const persistentCap = "Error Code invalid_request_error: 本会话累计调用已达 100 次上限，跨日不清零，重发也可能计次。请新开会话继续，已有合格记录不受影响。";
 test("cumulative cap warns once without compacting or responding to generic 400s", () => {
   const h = harness();
   h.ctx.mode = "print";
@@ -237,7 +238,10 @@ test("cumulative Error Code rejects quoted text, other codes and incomplete noti
   const h = harness();
   h.end(user(codedCap));
   h.end(reply(codedCap));
-  for (const text of [`log: ${codedCap}`, `${codedCap}\nunrelated`, codedCap.replace("100", "101"),
+  h.end(user(persistentCap));
+  for (const text of [persistentCap.replace("100", "101"), persistentCap.replace("请新开会话继续", "请稍后重试"),
+    persistentCap.replace("跨日不清零，重发也可能计次。", ""), `${persistentCap}\nunrelated`,
+    `log: ${codedCap}`, `${codedCap}\nunrelated`, codedCap.replace("100", "101"),
     codedCap.replace("invalid_request_error", "server_error"), codedCap.replace("请新开会话继续", "请稍后重试"),
     codedCap.replace("Error Code invalid_request_error: ", "400 "), "Error Code invalid_request_error: bad input"]) {
     h.end(assistant(text));
@@ -611,7 +615,7 @@ function cappedSession(error = codedCap) {
 
 const notice = codedCap.slice(codedCap.indexOf(": ") + 2);
 const body = { type: "invalid_request_error", param: "invalid_request_error", message: notice };
-for (const error of [cumulative, codedCap, `400: ${JSON.stringify(body)}`, `fixture API error (400): ${JSON.stringify({ error: body })}`]) {
+for (const error of [cumulative, codedCap, persistentCap, `400: ${JSON.stringify(body)}`, `fixture API error (400): ${JSON.stringify({ error: body })}`]) {
   test(`only dispatch after settlement; use fresh context once: ${error.slice(0, 32)}`, async () => {
     const { h, child } = cappedSession(error);
     h.end(h.state.branch.at(-1));

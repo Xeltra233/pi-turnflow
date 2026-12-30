@@ -1,6 +1,6 @@
 {
   "name": "pi-turnflow",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Provider-scoped history folding, turn-limit compaction and linked session handoff for Pi.",
   "type": "module",
   "keywords": ["pi-package"],
