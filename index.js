@@ -1,4 +1,5 @@
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, resizeImage } from "@earendil-works/pi-coding-agent";
+import { createRescue } from "./rescue.mjs";
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
@@ -82,8 +83,10 @@ function handoff(sm) {
   return { users, progress: { summary, branch, replies, tools, tasks: tasks.length ? tasks : undefined } };
 }
 
-async function startSession(ctx) {
-  const transfer = handoff(ctx.sessionManager);
+async function startSession(ctx, rescue, notes) {
+  const transfer = notes ? { users: [], progress: { excerpts: notes, attachments: "未携带，缺少必要材料时先询问" } }
+    : handoff(ctx.sessionManager);
+  if (transfer) transfer.users = rescue.context(transfer.users, ctx.sessionManager);
   if (!transfer) return ctx.ui.notify("当前分支末尾没有可续接的累计调用上限错误。", "warning");
   const oldId = ctx.sessionManager.getSessionId();
   const provider = ctx.model?.provider;
@@ -297,8 +300,15 @@ function registerRecovery(pi) {
   let switching = false;
   let prompting = false;
   const attempted = new Set();
+  const rescue = createRescue(pi, {
+    resize: (bytes, mime) => resizeImage(bytes, mime, { maxWidth: 1024, maxHeight: 1024, maxBytes: 512 * 1024, jpegQuality: 72 }),
+    fresh: (ctx, notes) => resume(ctx, false, notes),
+    send: content => pi.sendMessage({ customType: "turnflow:rescue", display: false, content }, { triggerTurn: true }),
+    blocked: () => switching || compacting || prompting,
+  });
 
   function invalidate() {
+    rescue.reset();
     pending = compacting = continuation = undefined;
   }
   pi.on("session_start", () => {
@@ -309,7 +319,8 @@ function registerRecovery(pi) {
   pi.on("session_shutdown", invalidate);
   pi.on("ui_prompt_start", () => { prompting = true; });
   pi.on("ui_prompt_end", () => { prompting = false; });
-  pi.on("input", () => { pending = undefined; });
+  pi.on("input", () => { pending = undefined; rescue.cancel(); });
+  pi.on("session_compact", rescue.reset);
 
   pi.on("tool_result", event => {
     const failed = workers(event)?.filter(r => r.status === "failed" && r.stopReason === "error" &&
@@ -351,6 +362,7 @@ function registerRecovery(pi) {
   }
 
   pi.on("message_end", ({ message }, ctx) => {
+    rescue.message(message, ctx);
     if (message?.role === "custom" && (message.customType === HANDOFF || message.customType === COMPACT)) {
       continuation = message.customType;
       return;
@@ -386,7 +398,7 @@ function registerRecovery(pi) {
   // Pi dispatches extension commands requested here after all settled handlers.
   // Only a command context has newSession(); never patch the host runner.
   pi.on("agent_settled", (event, ctx) => {
-    if (!pending) return;
+    if (!pending) return rescue.settle(event, ctx);
     if (event.aborted || pending !== ctx.sessionManager.getSessionId()) {
       pending = undefined;
       return;
@@ -394,7 +406,7 @@ function registerRecovery(pi) {
     pi.sendUserMessage("/turnflow _resume", { expandPromptTemplates: true });
   });
 
-  return async function resume(ctx, automatic) {
+  async function resume(ctx, automatic, notes) {
     if (automatic && pending !== ctx.sessionManager.getSessionId()) return;
     pending = undefined;
     if (switching) return ctx.ui.notify("正在续接，请勿重复操作。", "warning");
@@ -406,16 +418,17 @@ function registerRecovery(pi) {
     }
     switching = true;
     try {
-      await startSession(ctx);
+      await startSession(ctx, rescue, notes);
     } finally {
       switching = false;
     }
-  };
+  }
+  return { resume, rescue };
 }
 
 /** @param {import("@earendil-works/pi-coding-agent").ExtensionAPI} pi */
 export default function turnflow(pi) {
-  const resume = registerRecovery(pi);
+  const { resume, rescue } = registerRecovery(pi);
   pi.registerFlag("turnflow", {
     type: "string", description: "为指定供应商开启请求折叠：provider 或 provider:上限:保留轮数",
   });
@@ -465,22 +478,25 @@ export default function turnflow(pi) {
   pi.on("context", (event, ctx) => {
     const provider = ctx.model?.provider;
     const window = current(provider);
-    if (!window) return;
-    const { total, folded, messages } = fold(event.messages, window);
+    const input = rescue.context(event.messages, ctx.sessionManager);
+    const restored = input === event.messages ? undefined : { messages: input };
+    if (!window) return restored;
+    const { total, folded, messages } = fold(input, window);
     if (folded && !messages) {
       if (!last.get(provider)?.skipped) ctx.ui.notify("工具调用与结果无法安全配对，本次未折叠。", "warning");
       last.set(provider, { total, skipped: true });
-      return;
+      return restored;
     }
     last.set(provider, { total, sent: folded ? total - folded + 1 : total });
-    if (messages) return { messages };
+    return messages ? { messages } : restored;
   });
 
   pi.registerCommand("turnflow", {
-    description: "按供应商设置轮数保护；累计调用到顶自动续接，手动补救用 /turnflow continue",
+    description: "供应商轮数保护 · continue 续接 · rescue 处理超大请求",
     async handler(args, ctx) {
       const provider = ctx.model?.provider;
       let action = args.trim();
+      if (/^rescue(?:\s|$)/.test(action)) return rescue.command(action.slice(6).trim(), ctx);
       if (action === "continue" || action === "_resume") return resume(ctx, action === "_resume");
       let target;
       if (!action && ctx.mode === "tui") {

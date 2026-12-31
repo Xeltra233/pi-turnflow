@@ -41,6 +41,9 @@ async function fixture(t) {
     if (last.startsWith("<conversation>")) {
       return setTimeout(() => stream({ content: "TURNFLOW_TEST_SUMMARY" }), 80);
     }
+    if (last === "trigger-413" || last === "reject-again" || (last.includes("部分材料已隔离") && byRole(messages, "user").includes("reject-again"))) {
+      return fail("Request Entity Too Large", "request_too_large", 413);
+    }
     if (last.startsWith("[turnflow]")) {
       if (repeated) return fail(cap);
       return stream({ content: "RESUMED" });
@@ -75,7 +78,7 @@ async function fixture(t) {
   await writeFile(join(agent, "models.json"), JSON.stringify({ providers: { "turnflow-test": {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions",
     apiKey: "unused",
-    models: [{ id: "fixture", contextWindow: 128000, maxTokens: 4096 }],
+    models: [{ id: "fixture", input: ["text", "image"], contextWindow: 128000, maxTokens: 4096 }],
   } } }));
   await writeFile(join(agent, "settings.json"), JSON.stringify({
     retry: { enabled: true, baseDelayMs: 10, maxRetries: 1 },
@@ -131,7 +134,7 @@ async function runPi({ dir, requests, agent }, scenario, { flags = [], tools = "
     const { commands } = await command("get_commands");
     assert.ok(commands.some(c => c.name === "turnflow" && c.source === "extension"), stderr);
     assert.equal((await command("get_state")).model.provider, "turnflow-test");
-    await scenario({ command, prompt, requests, workspace, frames });
+    await scenario({ command, prompt, requests, workspace, frames, waitFor });
     assert.deepEqual(frames.filter(f => f.type === "extension_error"), []);
     child.stdin.end();
     assert.deepEqual(await exited, [0, null], stderr);
@@ -141,6 +144,38 @@ async function runPi({ dir, requests, agent }, scenario, { flags = [], tools = "
     if (child.exitCode === null && !child.signalCode) child.kill();
     await exited;
   }
+}
+
+for (const trigger of ["trigger-413", "reject-again"]) {
+  test(`RPC rescues once, persists the filter and retains tool pairs: ${trigger}`, async t => {
+    const host = await fixture(t);
+    let saved;
+    await runPi(host, async ({ command, prompt, requests, workspace }) => {
+      await writeFile(join(workspace, "proof.txt"), "LARGE_BODY\n".repeat(1100));
+      await prompt("first-task");
+      await prompt("run-read");
+      const n = requests.length;
+      const events = await prompt(trigger, 2);
+      assert.equal(requests.length, n + 2);
+      assert.match(JSON.stringify(requests[n]), /LARGE_BODY/);
+      assert.doesNotMatch(JSON.stringify(requests[n+1]), /LARGE_BODY/);
+      assert.deepEqual(requests[n+1].filter(m => m.role === "tool").map(m => m.tool_call_id), ["read_1"]);
+      if (trigger === "reject-again") assert.ok(events.some(f => f.method === "notify" && /停止自动重试/.test(f.message)));
+      saved = (await command("get_state")).sessionFile;
+      assert.match(await readFile(saved, "utf8"), /LARGE_BODY/);
+    });
+    await runPi(host, async ({ command, prompt, requests, waitFor, frames }) => {
+      await prompt("inspect");
+      assert.doesNotMatch(JSON.stringify(requests.at(-1)), /LARGE_BODY/);
+      assert.match(JSON.stringify(requests.at(-1)), /first-task/);
+      const at = frames.length;
+      await prompt("/turnflow rescue new", 0);
+      await waitFor(f => f.type === "agent_settled", at);
+      assert.match(text(requests.at(-1).at(-1)), /first-task/);
+      assert.doesNotMatch(JSON.stringify(requests.at(-1)), /LARGE_BODY/);
+      assert.notEqual((await command("get_state")).sessionFile, saved);
+    }, { flags: ["--session", saved] });
+  });
 }
 
 test("RPC folds only outbound history, preserves tool pairs, and resets a session override", async t => {
