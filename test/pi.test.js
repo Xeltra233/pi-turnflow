@@ -52,6 +52,7 @@ async function fixture(t) {
     if (last === "retry" && retries++ === 0) return fail("overloaded", "transient", 503);
     if (last.startsWith("trigger-limit")) return fail("rate limit", "session_turn_limit_exceeded");
     if (last === "persistent-cap") return fail(persistentCap);
+    if (last === "model-cap") return fail("GPT " + persistentCap, null);
     if (last === "cap" || last === "double-cap") {
       repeated = last === "double-cap";
       return fail(cap);
@@ -259,7 +260,24 @@ test("Pi's subagent example returns the failed task to the original parent witho
   }, { flags: ["-e", example], tools: "read,subagent" });
 });
 
-for (const trigger of ["cap", "persistent-cap", "double-cap"]) {
+test("RPC manual continue moves a successful conversation and sends the latest reply once", async t => {
+  await runPi(await fixture(t), async ({ command, prompt, requests, frames, waitFor }) => {
+    await prompt("first-task");
+    const before = await command("get_state");
+    const start = frames.length;
+    await prompt("/turnflow continue", 0);
+    await waitFor(f => f.type === "agent_settled", start);
+    const after = await command("get_state");
+    assert.notEqual(after.sessionId, before.sessionId);
+    assert.equal(JSON.parse((await readFile(after.sessionFile, "utf8")).split("\n")[0]).parentSession, before.sessionFile);
+    assert.equal(requests.length, 2);
+    const sent = byRole(requests.at(-1), "user");
+    assert.deepEqual(sent.slice(0, -1), ["first-task"]);
+    assert.match(sent.at(-1), /done-first-task/);
+  });
+});
+
+for (const trigger of ["cap", "persistent-cap", "model-cap", "double-cap"]) {
   test(`RPC links the original file and sends the active user history exactly once: ${trigger}`, async t => {
     await runPi(await fixture(t), async ({ command, prompt, requests }) => {
       await prompt("first-task");
